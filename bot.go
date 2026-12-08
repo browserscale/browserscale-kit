@@ -3,7 +3,6 @@ package kit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"io"
 	"iter"
@@ -59,8 +58,8 @@ type Bot[S, J any] struct {
 	// Finish runs once when the jobs are over, however the run ended, e.g.
 	// to write a summary; r.Context() is over when the run was canceled.
 	Finish func(r *Run, s *S)
-	// Browser adjusts the config of every browser rented, e.g. its country.
-	Browser func(c *browserscale.BrowserConfig, s *S)
+	// Browser adjusts what every rent asks for, e.g. its country.
+	Browser func(o *browserscale.RentOptions, s *S)
 	// Browsers is how many browsers the jobs have at most at once, for jobs
 	// that need one only sometimes; no limit when nil or 0.
 	Browsers func(s *S) int
@@ -127,9 +126,9 @@ type Options struct {
 	// flow after this one, as "stopped", and stops the run. With Hold its
 	// browser keeps running.
 	From, Until string
-	// Attach is the session id of a running browser for the first job,
-	// reached at Grpc. It keeps running afterwards.
-	Attach, Grpc string
+	// Attach is the session id of a running browser of the API key's
+	// account, for the first job. It keeps running afterwards.
+	Attach string
 	// Hold keeps the browser of a job that failed unexpectedly, or stopped
 	// after Until, running and stops the run, to look at the page and go on
 	// from there.
@@ -168,14 +167,10 @@ func parseOptions(args []string) (Options, mainFlags, error) {
 	})
 	fs.StringVar(&o.From, "from", "", "start the first flow with this step at it")
 	fs.StringVar(&o.Until, "until", "", "stop that flow after this step, and the run with it")
-	fs.StringVar(&o.Attach, "attach", "", "session id of a running browser for the first job; it keeps running")
-	fs.StringVar(&o.Grpc, "grpc", "", "gRPC URL of the browser given with -attach")
+	fs.StringVar(&o.Attach, "attach", "", "session id of a running browser of the account for the first job; it keeps running")
 	fs.BoolVar(&o.Hold, "hold", false, "keep the browser of a job that failed unexpectedly, or stopped by -until, and stop the run")
 	if err := fs.Parse(args); err != nil {
 		return o, mf, err
-	}
-	if (o.Attach == "") != (o.Grpc == "") {
-		return o, mf, errors.New("-attach and -grpc go together")
 	}
 	o.Log = os.Stdout
 	if *events {

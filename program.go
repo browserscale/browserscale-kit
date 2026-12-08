@@ -39,8 +39,8 @@ type Program[S any] struct {
 	Settings func(f *form.Form, s *S)
 	// Tasks are the program's kinds of jobs, each a Task with its own name.
 	Tasks []Tasker[S]
-	// Browser adjusts the config of every browser rented, e.g. its country.
-	Browser func(c *browserscale.BrowserConfig, s *S)
+	// Browser adjusts what every rent asks for, e.g. its country.
+	Browser func(o *browserscale.RentOptions, s *S)
 	// Browsers is how many browsers the program's jobs have at most at once;
 	// a job that wants one more waits for one to be given back. No limit
 	// when nil or 0.
@@ -149,9 +149,6 @@ func Main[S any](b Runnable[S]) {
 			os.Exit(1)
 		}
 		return
-	}
-	if ep := os.Getenv("BROWSERSCALE_ENDPOINT"); ep != "" {
-		browserscale.SetApiEndpoint(ep)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -292,6 +289,7 @@ func (p Program[S]) start(ctx context.Context, o Options, h hooks) (*Report, err
 	core.runDir, core.out, core.emit = runDir, rn.saves, ev.emit
 	values := schema.ToMap()
 	rn.key = apiKey(values)
+	rn.client = newClient(rn.key)
 	name, rule := proxySetting(schema, values)
 	if cc, managed := proxy.Managed(name); managed {
 		rn.country, rn.botCountry = cc, rule.Wants()[proxy.Country]
@@ -306,7 +304,7 @@ func (p Program[S]) start(ctx context.Context, o Options, h hooks) (*Report, err
 		rn.proxies = newProxies(src)
 	}
 	if p.Browser != nil {
-		rn.configure = func(c *browserscale.BrowserConfig) { p.Browser(c, s) }
+		rn.configure = func(o *browserscale.RentOptions) { p.Browser(o, s) }
 	}
 	if p.Browsers != nil {
 		if n := p.Browsers(s); n > 0 {

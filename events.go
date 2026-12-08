@@ -38,7 +38,7 @@ import (
 //	retry    the job is tried again, Text says why
 //	end      the job ended as End, of Tone; Text is the detail, Data has
 //	         seconds and, for errors, code and shot
-//	held     the browser of a job keeps running; Data has session and grpc
+//	held     the browser of a job keeps running; Data has session
 //	stop     the run stops early, Text says why
 //	done     the run is over; Data has ends, the count of each, and for
 //	         named tasks tasks, each one's counts by name

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -97,21 +96,4 @@ func transportFault(err error) bool {
 		return true
 	}
 	return false
-}
-
-// rentCode picks the rent API's failure code out of a RentBrowser error.
-func rentCode(err error) string {
-	msg := err.Error()
-	for _, c := range rentCodes {
-		if strings.Contains(msg, c) {
-			return c
-		}
-	}
-	return ""
-}
-
-var rentCodes = []string{
-	"INVALID_API_KEY", "INSUFFICIENT_CREDITS", "INSUFFICIENT_PROXY_QUOTA",
-	"PROXY_CONNECTION_FAILED", "PROXY_SERVER_UNAVAILABLE", "PROXY_GENERATION_FAILED",
-	"NO_CAPACITY_AVAILABLE", "SESSION_LIMIT_REACHED", "BROWSER_CREATION_FAILED",
 }

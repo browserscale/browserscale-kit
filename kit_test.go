@@ -26,15 +26,18 @@ type fakeBrowserscale struct {
 	mu       sync.Mutex
 	rents    []error // what each rent returns, nil for a browser; a browser once they run out
 	rented   int
+	asked    []browserscale.RentOptions // what each rent asked for
+	attached []string                   // the sessions attached to
 	released []bool
 }
 
 func (f *fakeBrowserscale) hooks() hooks {
 	return hooks{
-		rent: func(ctx context.Context, c *browserscale.BrowserConfig) (*browserscale.CloudBrowser, error) {
+		rent: func(ctx context.Context, c *browserscale.Client, o browserscale.RentOptions) (*browserscale.CloudBrowser, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.rented++
+			f.asked = append(f.asked, o)
 			if len(f.rents) > 0 {
 				err := f.rents[0]
 				f.rents = f.rents[1:]
@@ -47,7 +50,10 @@ func (f *fakeBrowserscale) hooks() hooks {
 		proxyOf: func(context.Context, *browserscale.CloudBrowser) (proxy.Proxy, error) {
 			return proxy.Proxy{Host: "managed.example", Port: 9}, nil
 		},
-		attach: func(ctx context.Context, grpc, key, session string) (*browserscale.CloudBrowser, error) {
+		attach: func(ctx context.Context, c *browserscale.Client, session string) (*browserscale.CloudBrowser, error) {
+			f.mu.Lock()
+			f.attached = append(f.attached, session)
+			f.mu.Unlock()
 			return &browserscale.CloudBrowser{}, nil
 		},
 		release: func(b *browserscale.CloudBrowser, keep bool) {
@@ -55,7 +61,7 @@ func (f *fakeBrowserscale) hooks() hooks {
 			f.released = append(f.released, keep)
 			f.mu.Unlock()
 		},
-		session: func(*browserscale.CloudBrowser) (string, string) { return "s1", "grpc://x" },
+		session: func(*browserscale.CloudBrowser) string { return "s1" },
 		newPage: func(context.Context, *browserscale.CloudBrowser, bool) (*browserscale.Page, error) {
 			return &browserscale.Page{}, nil
 		},
@@ -270,8 +276,8 @@ func proxiedSettings(f *form.Form, s *proxied) {
 func TestRentWaitsAndRotatesProxies(t *testing.T) {
 	t.Setenv("BROWSERSCALE_API_KEY", "k")
 	fb := &fakeBrowserscale{rents: []error{
-		errors.New("rent session failed: PROXY_CONNECTION_FAILED"),
-		errors.New("rent session failed: NO_CAPACITY_AVAILABLE"),
+		&browserscale.RentError{Op: "rent", Code: "PROXY_CONNECTION_FAILED"},
+		&browserscale.RentError{Op: "rent", Code: "NO_CAPACITY_AVAILABLE"},
 		nil,
 	}}
 	b := Bot[proxied, none]{
@@ -565,7 +571,7 @@ func TestCloseBrowserKeepsProxy(t *testing.T) {
 
 func TestPinnedProxyThatFailsTriesAnother(t *testing.T) {
 	t.Setenv("BROWSERSCALE_API_KEY", "k")
-	fb := &fakeBrowserscale{rents: []error{errors.New("rent session failed: PROXY_CONNECTION_FAILED")}}
+	fb := &fakeBrowserscale{rents: []error{&browserscale.RentError{Op: "rent", Code: "PROXY_CONNECTION_FAILED"}}}
 	var used []string
 	b := Bot[proxied, none]{
 		Settings: proxiedSettings,
@@ -587,7 +593,7 @@ func TestPinnedProxyThatFailsTriesAnother(t *testing.T) {
 
 func TestFatalRentStopsRun(t *testing.T) {
 	t.Setenv("BROWSERSCALE_API_KEY", "k")
-	fb := &fakeBrowserscale{rents: []error{errors.New("rent session failed: INVALID_API_KEY")}}
+	fb := &fakeBrowserscale{rents: []error{&browserscale.RentError{Op: "rent", Code: "INVALID_API_KEY"}}}
 	b := Bot[none, none]{
 		Jobs: func(r *Run, s *none) iter.Seq[none] { return Times[none](3, nil) },
 		Job: func(j *Job, s *none, _ none) error {
@@ -700,9 +706,57 @@ func TestAttachedBrowserKeepsRunning(t *testing.T) {
 		_, err := j.Page()
 		return err
 	}}
-	r := runBot(t, b, Options{Attach: "s9", Grpc: "grpc://x"}, fb, nil)
-	if r.rep.Ends[EndDone] != 1 || fb.rented != 0 || len(fb.released) != 1 || !fb.released[0] {
-		t.Fatalf("report %+v, rented %d, released %v", r.rep, fb.rented, fb.released)
+	r := runBot(t, b, Options{Attach: "s9"}, fb, nil)
+	if r.rep.Ends[EndDone] != 1 || fb.rented != 0 || len(fb.released) != 1 || !fb.released[0] || !slices.Equal(fb.attached, []string{"s9"}) {
+		t.Fatalf("report %+v, rented %d, released %v, attached %v", r.rep, fb.rented, fb.released, fb.attached)
+	}
+}
+
+// Attaching takes the account's key, as renting does.
+func TestAttachNeedsTheKey(t *testing.T) {
+	t.Setenv("BROWSERSCALE_API_KEY", "")
+	fb := &fakeBrowserscale{}
+	b := Bot[none, none]{Job: func(j *Job, s *none, _ none) error {
+		_, err := j.Page()
+		return err
+	}}
+	r := runBot(t, b, Options{Attach: "s9"}, fb, nil)
+	if r.err == nil || !strings.Contains(r.err.Error(), "API key") || len(fb.attached) != 0 {
+		t.Fatalf("err = %v, attached %v", r.err, fb.attached)
+	}
+}
+
+// A rent asks for the lease, the job's proxy as the browser takes it, and
+// what the bot's Browser adds; with managed proxies for their country.
+func TestRentOptions(t *testing.T) {
+	t.Setenv("BROWSERSCALE_API_KEY", "k")
+	run := func(proxies string, files map[string]string) browserscale.RentOptions {
+		fb := &fakeBrowserscale{}
+		b := Bot[proxied, none]{
+			Settings: proxiedSettings,
+			Lease:    3 * time.Minute,
+			Browser:  func(o *browserscale.RentOptions, s *proxied) { o.Timezone = "Europe/Berlin" },
+			Job: func(j *Job, s *proxied, _ none) error {
+				_, err := j.Browser()
+				return err
+			},
+		}
+		r := runBot(t, b, Options{Settings: map[string]any{"proxies": proxies}}, fb, files)
+		if r.err != nil || len(fb.asked) != 1 {
+			t.Fatalf("%s: %v, asked %+v", proxies, r.err, fb.asked)
+		}
+		return fb.asked[0]
+	}
+	own := run("proxies.txt", map[string]string{"proxies.txt": "socks5h://u:p@a.example:1080\n"})
+	if want := (browserscale.RentOptions{
+		Duration: 3 * time.Minute, Timezone: "Europe/Berlin",
+		Proxy: browserscale.Proxy{Scheme: "socks5", Host: "a.example", Port: 1080, Username: "u", Password: "p"},
+	}); own != want {
+		t.Errorf("own proxy: asked %+v, want %+v", own, want)
+	}
+	managed := run("managed:de", nil)
+	if want := (browserscale.RentOptions{Duration: 3 * time.Minute, Timezone: "Europe/Berlin", Country: "DE"}); managed != want {
+		t.Errorf("managed: asked %+v, want %+v", managed, want)
 	}
 }
 

@@ -21,12 +21,12 @@ import (
 
 // hooks are the calls into browserscale, swapped in tests.
 type hooks struct {
-	rent func(ctx context.Context, c *browserscale.BrowserConfig) (*browserscale.CloudBrowser, error)
+	rent func(ctx context.Context, c *browserscale.Client, o browserscale.RentOptions) (*browserscale.CloudBrowser, error)
 	// proxyOf is the proxy a browser goes through, as the session reports it.
 	proxyOf func(ctx context.Context, b *browserscale.CloudBrowser) (proxy.Proxy, error)
-	attach  func(ctx context.Context, grpc, key, session string) (*browserscale.CloudBrowser, error)
+	attach  func(ctx context.Context, c *browserscale.Client, session string) (*browserscale.CloudBrowser, error)
 	release func(b *browserscale.CloudBrowser, keep bool)
-	session func(b *browserscale.CloudBrowser) (id, grpc string)
+	session func(b *browserscale.CloudBrowser) string
 	newPage func(ctx context.Context, b *browserscale.CloudBrowser, attached bool) (*browserscale.Page, error)
 	shot    func(ctx context.Context, p *browserscale.Page) ([]byte, error)
 	sleep   func(ctx context.Context, d time.Duration) error
@@ -34,7 +34,9 @@ type hooks struct {
 
 func defaultHooks() hooks {
 	return hooks{
-		rent: browserscale.RentBrowser,
+		rent: func(ctx context.Context, c *browserscale.Client, o browserscale.RentOptions) (*browserscale.CloudBrowser, error) {
+			return c.Rent(ctx, o)
+		},
 		proxyOf: func(ctx context.Context, b *browserscale.CloudBrowser) (proxy.Proxy, error) {
 			id, err := b.GetClientIdentity(ctx)
 			if err != nil {
@@ -43,7 +45,9 @@ func defaultHooks() hooks {
 			p := id.Proxy
 			return proxy.Proxy{Scheme: p.Scheme, Host: p.Host, Port: p.Port, Username: p.Username, Password: p.Password}, nil
 		},
-		attach: browserscale.ConnectSession,
+		attach: func(ctx context.Context, c *browserscale.Client, session string) (*browserscale.CloudBrowser, error) {
+			return c.Connect(ctx, session)
+		},
 		release: func(b *browserscale.CloudBrowser, keep bool) {
 			if keep {
 				_ = b.CloseConn()
@@ -53,7 +57,7 @@ func defaultHooks() hooks {
 			defer cancel()
 			_, _ = b.StopBrowser(ctx)
 		},
-		session: func(b *browserscale.CloudBrowser) (string, string) { return b.SessionId(), b.GrpcUrl() },
+		session: (*browserscale.CloudBrowser).SessionId,
 		newPage: func(ctx context.Context, b *browserscale.CloudBrowser, attached bool) (*browserscale.Page, error) {
 			if attached {
 				return b.FocusedPage(ctx)
@@ -80,6 +84,15 @@ func defaultHooks() hooks {
 	}
 }
 
+// newClient is the run's client for key, on the deployment
+// BROWSERSCALE_ENDPOINT names when it is set.
+func newClient(key string) *browserscale.Client {
+	if ep := os.Getenv("BROWSERSCALE_ENDPOINT"); ep != "" {
+		return browserscale.NewClient(key, browserscale.WithEndpoint(ep))
+	}
+	return browserscale.NewClient(key)
+}
+
 type runner struct {
 	name    string
 	core    *runCore
@@ -89,13 +102,15 @@ type runner struct {
 	h       hooks
 	dataDir string
 	runDir  string
+	// client rents and attaches with the run's API key, key.
+	client  *browserscale.Client
 	key     string
 	proxies *proxies
 	// country is the managed proxies' country the setting names, when the
 	// run uses them; botCountry the field's.
 	country    string
 	botCountry string
-	configure  func(*browserscale.BrowserConfig)
+	configure  func(*browserscale.RentOptions)
 	lease      time.Duration
 	retries    int
 	stopAfter  int
@@ -135,6 +150,16 @@ var rentFatal = map[string]string{
 	"INSUFFICIENT_PROXY_QUOTA": "The browserscale account's proxy traffic is used up.",
 }
 
+// rentCode is the rent API's failure code in a rent's error, empty for an
+// error that isn't the API's refusal.
+func rentCode(err error) string {
+	var re *browserscale.RentError
+	if errors.As(err, &re) {
+		return re.Code
+	}
+	return ""
+}
+
 // slot takes a place for the job's browser when the program limits them.
 func (rn *runner) slot(j *Job) error {
 	if rn.slots == nil || j.slot {
@@ -158,17 +183,17 @@ func (rn *runner) browserFor(j *Job) error {
 	if err := rn.slot(j); err != nil {
 		return err
 	}
+	if rn.key == "" {
+		return &fatalError{msg: "There's no browserscale API key: set BROWSERSCALE_API_KEY, or add an apiKey setting."}
+	}
 	if rn.opts.Attach != "" && rn.attached.CompareAndSwap(false, true) {
-		b, err := rn.h.attach(j.Ctx, rn.opts.Grpc, rn.key, rn.opts.Attach)
+		b, err := rn.h.attach(j.Ctx, rn.client, rn.opts.Attach)
 		if err != nil {
 			return &fatalError{msg: fmt.Sprintf("Couldn't attach to the browser %s: %v", rn.opts.Attach, err)}
 		}
 		j.browser, j.attached = b, true
 		j.emit(Event{Type: "browser", Data: map[string]any{"session": rn.opts.Attach, "attached": true}})
 		return nil
-	}
-	if rn.key == "" {
-		return &fatalError{msg: "There's no browserscale API key: set BROWSERSCALE_API_KEY, or add an apiKey setting."}
 	}
 	// A proxy the job took with Proxy stays its proxy: the browser goes out
 	// where its requests did.
@@ -185,27 +210,25 @@ func (rn *runner) browserFor(j *Job) error {
 				return err
 			}
 		}
-		cfg := browserscale.NewBrowserConfig(rn.key, int(rn.lease.Seconds()), p.Host, p.Port, p.Username, p.Password)
-		if scheme, _ := p.BrowserScheme(); e != nil && scheme == "socks5" {
-			cfg.WithProxyScheme(browserscale.ProxySOCKS5)
-		}
-		if e != nil && e.e.Masque != "" {
-			cfg.WithMasque(e.e.Masque)
-		}
-		if cc := cmp.Or(j.proxyParams[proxy.Country], rn.country, j.proxyDefaults[proxy.Country], rn.botCountry); e == nil && cc != "" {
-			cfg.WithCountryCode(strings.ToUpper(cc))
+		o := browserscale.RentOptions{Duration: rn.lease}
+		if e != nil {
+			o.Proxy = browserscale.Proxy{Host: p.Host, Port: p.Port, Username: p.Username, Password: p.Password, Masque: e.e.Masque}
+			if scheme, _ := p.BrowserScheme(); scheme == "socks5" {
+				o.Proxy.Scheme = string(browserscale.ProxySOCKS5)
+			}
+		} else if cc := cmp.Or(j.proxyParams[proxy.Country], rn.country, j.proxyDefaults[proxy.Country], rn.botCountry); cc != "" {
+			o.Country = strings.ToUpper(cc)
 		}
 		if rn.configure != nil {
-			rn.configure(cfg)
+			rn.configure(&o)
 		}
-		b, err := rn.h.rent(j.Ctx, cfg)
+		b, err := rn.h.rent(j.Ctx, rn.client, o)
 		if err == nil {
 			j.browser, j.proxy = b, e
 			if e != nil {
 				j.addr = &p
 			}
-			id, _ := rn.h.session(b)
-			data := map[string]any{"session": id}
+			data := map[string]any{"session": rn.h.session(b)}
 			if e != nil {
 				data["proxy"] = e.label()
 			}
@@ -400,8 +423,7 @@ func (rn *runner) release(j *Job, o outcome) outcome {
 	}
 	keep := j.attached || (rn.opts.Hold && ((o.unexpected && !o.again) || o.paused))
 	if keep && (o.unexpected || o.paused) {
-		id, grpc := rn.h.session(j.browser)
-		j.emit(Event{Type: "held", Data: map[string]any{"session": id, "grpc": grpc}})
+		j.emit(Event{Type: "held", Data: map[string]any{"session": rn.h.session(j.browser)}})
 		if !j.attached && o.unexpected {
 			rn.core.Stop(fmt.Sprintf("job %d failed at %s; its browser keeps running to look at", j.ID, or(j.step, "its start")))
 		}
