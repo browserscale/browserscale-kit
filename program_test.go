@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -197,6 +198,40 @@ func TestBrowsersLimit(t *testing.T) {
 	}
 	if most.Load() > 2 || f.rented != 4 || rep.Ends[EndDone] != 6 {
 		t.Fatalf("at most %d browsers at once, %d rented, %+v", most.Load(), f.rented, rep)
+	}
+}
+
+// Runs that name their folder by the time and start in the same second each
+// get a folder of their own.
+func TestRunsOfTheSameSecondGetTheirOwnFolders(t *testing.T) {
+	root := t.TempDir()
+	b := Bot[none, int]{Job: func(j *Job, s *none, _ int) error { return nil }}
+	const runs = 8
+	dirs := make([]string, runs)
+	var wg sync.WaitGroup
+	for i := range runs {
+		wg.Go(func() {
+			o := Options{Data: filepath.Join(root, "data"), Runs: filepath.Join(root, "runs"), Yes: true}
+			rep, err := b.start(context.Background(), o, (&fakeBrowserscale{}).hooks())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			dirs[i] = rep.Dir
+		})
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	slices.Sort(dirs)
+	if own := slices.Compact(slices.Clone(dirs)); len(own) != runs {
+		t.Fatalf("%d runs share %d folders: %v", runs, len(own), dirs)
+	}
+	for _, dir := range dirs {
+		if rows := readCSV(t, filepath.Join(dir, "status.csv")); len(rows) != 2 {
+			t.Fatalf("%s has the jobs of %d runs", dir, len(rows)-1)
+		}
 	}
 }
 

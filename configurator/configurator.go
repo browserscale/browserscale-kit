@@ -7,11 +7,14 @@
 package configurator
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/browserscale/browserscale-kit/form"
@@ -40,7 +43,8 @@ type Configurator struct {
 	//     and do not write the file back. Requires ConfigPath to exist
 	//     unless the schema has no required fields without a default.
 	//     When PreselectedRunName is also empty, a timestamp run name is
-	//     chosen automatically.
+	//     chosen automatically and its folder made, so that runs starting
+	//     in the same second each get their own.
 	PreselectedRunName string
 	SkipEdit           bool
 	// Overrides are values over ConfigPath's, by field name, for this run
@@ -125,7 +129,7 @@ func (c *Configurator) pickRunName() (string, error) {
 	}
 
 	if c.SkipEdit {
-		return time.Now().Format("2006-01-02_150405"), nil
+		return newRunName(c.RunsDirectory, time.Now())
 	}
 
 	if c.Renderer == nil {
@@ -136,4 +140,26 @@ func (c *Configurator) pickRunName() (string, error) {
 		return "", fmt.Errorf("prompt run name: %w", err)
 	}
 	return runName, nil
+}
+
+// newRunName names a run starting at t by the time and makes its folder, so
+// that no other run has it: one of the same second gets a number behind the
+// time. Making the folder is what takes the name, also from a run that
+// another process starts at the same moment.
+func newRunName(runsDirectory string, t time.Time) (string, error) {
+	if err := os.MkdirAll(runsDirectory, 0o755); err != nil {
+		return "", err
+	}
+	base := t.Format("2006-01-02_150405")
+	name := base
+	for i := 2; ; i++ {
+		err := os.Mkdir(filepath.Join(runsDirectory, name), 0o755)
+		if err == nil {
+			return name, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		name = base + "-" + strconv.Itoa(i)
+	}
 }
